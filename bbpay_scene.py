@@ -19,7 +19,7 @@ COIN_TEXT = "bobi.co"
 RES_X, RES_Y = 1920, 1080
 SAMPLES = 1024           # max samples (adaptive sampling stops early when clean)
 USE_GPU = True           # use NVIDIA/AMD/Intel GPU if one is found, else CPU
-HAZE = 0.005             # atmospheric haze density (0 = off)
+HAZE = 0.012             # atmospheric haze density (0 = off)
 ELEV = 11.5              # camera looks down by this many degrees
 # ----------------------------------------------------------------------
 
@@ -243,15 +243,40 @@ set_in(_b, ["Coat Weight", "Clearcoat"], 1.0)
 set_in(_b, ["Coat Roughness", "Clearcoat Roughness"], 0.03)
 M_COIN_LIGHT = make_mat("CoinLight", base=(0.2, 0.45, 1.0, 1),
                         emit=(0.1, 0.3, 1.0, 1), emit_strength=0.9, rough=0.2)
-M_GLASS = make_mat("Glass", base=(0.45, 0.65, 1.0, 1), rough=0.02,
-                   transmission=1.0, ior=1.52,
-                   emit=(0.05, 0.2, 1.0, 1), emit_strength=0.4)
+# Real glass: clear surface, mirror smooth, IOR 1.5; colour comes from the
+# glass thickness (volume absorption), not from fake emission.
+M_GLASS = make_mat("Glass", base=(0.95, 0.98, 1.0, 1), rough=0.0,
+                   transmission=1.0, ior=1.5)
+def add_absorption(mat, color, density):
+    nt = mat.node_tree
+    ab = nt.nodes.new("ShaderNodeVolumeAbsorption")
+    ab.inputs["Color"].default_value = color
+    ab.inputs["Density"].default_value = density
+    out = [n for n in nt.nodes if n.bl_idname == "ShaderNodeOutputMaterial"][0]
+    nt.links.new(ab.outputs[0], out.inputs["Volume"])
+
+
+def add_bump(mat, scale, strength, detail=8.0):
+    nt = mat.node_tree
+    tex = nt.nodes.new("ShaderNodeTexNoise")
+    tex.inputs["Scale"].default_value = scale
+    tex.inputs["Detail"].default_value = detail
+    bump = nt.nodes.new("ShaderNodeBump")
+    bump.inputs["Strength"].default_value = strength
+    nt.links.new(tex.outputs["Fac"], bump.inputs["Height"])
+    bsdf = nt.nodes["Principled BSDF"]
+    nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+
+
+add_absorption(M_GLASS, (0.22, 0.52, 1.0, 1), 3.0)
+
 M_GLOW_BLUE = emissive("GlowBlue", (0.04, 0.2, 1.0, 1), 1.2)
 M_GLOW_CYAN = emissive("GlowCyan", (0.15, 0.5, 1.0, 1), 4.0)
 M_WHITE = emissive("White", (1, 1, 1, 1), 1.6)
 M_WHITE_SOFT = emissive("WhiteSoft", (0.95, 0.97, 1.0, 1), 1.0)
 M_FLOOR = make_mat("Floor", base=(0.004, 0.012, 0.06, 1), rough=0.06,
                    metallic=0.6)
+add_bump(M_FLOOR, 60.0, 0.03)
 M_PLATFORM = make_mat("Platform", base=(0.02, 0.05, 0.2, 1), rough=0.05,
                       metallic=0.8)
 
@@ -365,7 +390,7 @@ CUBES = [
     (1518, 205, 0.6, -0.3), (1800, 430, 0.65, -2.0), (1635, 455, 0.27, 0.5),
     (1680, 705, 0.62, -1.2), (1520, 605, 0.18, 1.0), (330, 880, 0.3, -2.0),
 ]
-M_WIRE = emissive("Wire", (0.2, 0.5, 1.0, 1), 2.5)
+M_WIRE = emissive("Wire", (0.2, 0.5, 1.0, 1), 1.6)
 for i, (px, py, s, dy) in enumerate(CUBES):
     x, z = to_world(px, py)
     rot = (random.uniform(0, 3), random.uniform(0, 3), random.uniform(0, 3))
@@ -382,7 +407,7 @@ for i, (px, py, s, dy) in enumerate(CUBES):
     w = bpy.context.active_object
     w.name = f"CubeEdge{i}"
     wf = w.modifiers.new("wire", "WIREFRAME")
-    wf.thickness = s * 0.035
+    wf.thickness = s * 0.022
     assign(w, M_WIRE)
 
 # sparkle particles
@@ -412,9 +437,45 @@ def area(name, loc, energy, color, size, target):
     return lo
 
 
+def softbox(name, loc, size, strength, color, aim_obj):
+    bpy.ops.mesh.primitive_plane_add(size=1, location=loc)
+    o = bpy.context.active_object
+    o.name = name
+    o.scale = (size[0], size[1], 1)
+    c = o.constraints.new("TRACK_TO")
+    c.target = aim_obj
+    c.track_axis = "TRACK_Z"
+    c.up_axis = "UP_Y"
+    o.visible_camera = False
+    o.visible_shadow = False
+    assign(o, emissive(name + "M", color, strength))
+    return o
+
+
 aim = bpy.data.objects.new("Aim", None)
 scene.collection.objects.link(aim)
 aim.location = (0, 0, 0)
+softbox("SoftL", (-8, -3, 2), (1.2, 7), 22.0, (0.8, 0.9, 1.0, 1), aim)
+softbox("SoftR", (8, -3, 2), (1.2, 7), 22.0, (0.6, 0.8, 1.0, 1), aim)
+softbox("SoftTop", (0, -2, 8), (7, 1.6), 14.0, (0.85, 0.92, 1.0, 1), aim)
+softbox("SoftBack", (0, 6, 1), (9, 0.7), 12.0, (0.2, 0.5, 1.0, 1), aim)
+
+# a spot light from above makes a visible beam in the haze
+_sp = bpy.data.lights.new("Beam", "SPOT")
+_sp.energy = 2500
+_sp.color = (0.5, 0.7, 1.0)
+_sp.spot_size = math.radians(24)
+_sp.spot_blend = 0.6
+_sp.shadow_soft_size = 0.2
+_so = bpy.data.objects.new("Beam", _sp)
+scene.collection.objects.link(_so)
+_so.location = (0, -0.5, 7)
+_so.rotation_euler = (0, 0, 0)
+_c = _so.constraints.new("TRACK_TO")
+_c.target = coin
+_c.track_axis = "TRACK_NEGATIVE_Z"
+_c.up_axis = "UP_Y"
+
 area("Key", (0, -6, 5), 120, (0.6, 0.75, 1.0), 3, aim)
 area("RimBack", (0, 5, 3), 250, (0.1, 0.35, 1.0), 6, aim)
 area("Under", (0, -3, pz + 0.5), 60, (0.1, 0.4, 1.0), 5, aim)
@@ -465,7 +526,18 @@ def add_glow():
                 except Exception:
                     pass
         ng.links.new(rl.outputs[0], gl.inputs[0])
-        ng.links.new(gl.outputs[0], out.inputs[0])
+        last = gl
+        try:                                    # subtle chromatic aberration
+            ld = ng.nodes.new("CompositorNodeLensdist")
+            if "Dispersion" in ld.inputs:
+                ld.inputs["Dispersion"].default_value = 0.015
+            if "Distort" in ld.inputs:
+                ld.inputs["Distort"].default_value = 0.0
+            ng.links.new(last.outputs[0], ld.inputs[0])
+            last = ld
+        except Exception as ex:
+            print("Lens effect skipped:", ex)
+        ng.links.new(last.outputs[0], out.inputs[0])
         print("Glow: enabled")
     except Exception as ex:
         print("Glow skipped:", ex)
