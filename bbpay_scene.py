@@ -17,7 +17,9 @@ TITLE = "BBpay 波币钱包"
 SUBTITLE = "C2C 数字资产交易平台"
 COIN_TEXT = "bobi.co"
 RES_X, RES_Y = 1920, 1080
-SAMPLES = 128            # raise for cleaner image, lower for faster test
+SAMPLES = 1024           # max samples (adaptive sampling stops early when clean)
+USE_GPU = True           # use NVIDIA/AMD/Intel GPU if one is found, else CPU
+HAZE = 0.005             # atmospheric haze density (0 = off)
 ELEV = 11.5              # camera looks down by this many degrees
 # ----------------------------------------------------------------------
 
@@ -37,13 +39,50 @@ scene = bpy.context.scene
 
 # ------------------------------ render setup --------------------------
 scene.render.engine = "CYCLES"
-scene.cycles.device = "CPU"
-scene.cycles.samples = SAMPLES
-scene.cycles.use_denoising = True
-scene.cycles.max_bounces = 8
-scene.cycles.transmission_bounces = 8
-scene.cycles.caustics_reflective = False
-scene.cycles.caustics_refractive = False
+cy = scene.cycles
+cy.device = "CPU"
+if USE_GPU:
+    try:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        for kind in ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL"):
+            try:
+                prefs.compute_device_type = kind
+                prefs.get_devices()
+                gpus = [d for d in prefs.devices if d.type != "CPU"]
+                if gpus:
+                    for d in prefs.devices:
+                        d.use = True
+                    cy.device = "GPU"
+                    print("Rendering on GPU:", kind, [d.name for d in gpus])
+                    break
+            except Exception:
+                continue
+    except Exception as ex:
+        print("GPU setup skipped:", ex)
+cy.samples = SAMPLES
+cy.use_adaptive_sampling = True
+cy.adaptive_threshold = 0.004
+cy.adaptive_min_samples = 64
+cy.use_denoising = True
+try:
+    cy.denoiser = "OPENIMAGEDENOISE"
+    cy.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+    cy.denoising_prefilter = "ACCURATE"
+except Exception:
+    pass
+# realistic light transport
+cy.max_bounces = 24
+cy.diffuse_bounces = 6
+cy.glossy_bounces = 12
+cy.transmission_bounces = 16
+cy.transparent_max_bounces = 16
+cy.volume_bounces = 2
+cy.sample_clamp_indirect = 10.0
+cy.caustics_reflective = False   # keep fireflies down; glass still refracts
+cy.caustics_refractive = False
+cy.blur_glossy = 0.5
+scene.render.film_transparent = False
+scene.cycles.film_exposure = 1.0
 scene.render.resolution_x = RES_X
 scene.render.resolution_y = RES_Y
 scene.render.resolution_percentage = 100
@@ -51,6 +90,8 @@ scene.render.image_settings.file_format = "PNG"
 scene.render.filepath = out_path
 try:
     scene.view_settings.view_transform = "Standard"
+    scene.view_settings.look = "None"
+    scene.view_settings.exposure = 0.0
 except Exception:
     pass
 
@@ -61,6 +102,13 @@ world.use_nodes = True
 bg = world.node_tree.nodes["Background"]
 bg.inputs[0].default_value = (0.002, 0.006, 0.03, 1)
 bg.inputs[1].default_value = 1.0
+if HAZE > 0:                      # thin blue haze: soft light falloff + depth
+    wn = world.node_tree.nodes
+    sc = wn.new("ShaderNodeVolumeScatter")
+    sc.inputs["Color"].default_value = (0.25, 0.45, 1.0, 1)
+    sc.inputs["Density"].default_value = HAZE
+    sc.inputs["Anisotropy"].default_value = 0.4
+    world.node_tree.links.new(sc.outputs[0], wn["World Output"].inputs["Volume"])
 
 
 # ------------------------------ helpers -------------------------------
@@ -189,20 +237,23 @@ def add_box(name, size, loc, mat, rot=(0, 0, 0)):
 
 # ------------------------------ materials -----------------------------
 M_COIN = make_mat("Coin", base=(0.01, 0.06, 0.9, 1), emit=(0.02, 0.1, 1.0, 1),
-                  emit_strength=0.7, rough=0.18)
+                  emit_strength=0.7, rough=0.12)
+_b = M_COIN.node_tree.nodes["Principled BSDF"]
+set_in(_b, ["Coat Weight", "Clearcoat"], 1.0)
+set_in(_b, ["Coat Roughness", "Clearcoat Roughness"], 0.03)
 M_COIN_LIGHT = make_mat("CoinLight", base=(0.2, 0.45, 1.0, 1),
                         emit=(0.1, 0.3, 1.0, 1), emit_strength=0.9, rough=0.2)
-M_GLASS = make_mat("Glass", base=(0.25, 0.5, 1.0, 1), rough=0.04,
-                   transmission=1.0, ior=1.45,
+M_GLASS = make_mat("Glass", base=(0.45, 0.65, 1.0, 1), rough=0.02,
+                   transmission=1.0, ior=1.52,
                    emit=(0.05, 0.2, 1.0, 1), emit_strength=0.4)
 M_GLOW_BLUE = emissive("GlowBlue", (0.04, 0.2, 1.0, 1), 1.2)
 M_GLOW_CYAN = emissive("GlowCyan", (0.15, 0.5, 1.0, 1), 4.0)
 M_WHITE = emissive("White", (1, 1, 1, 1), 1.6)
 M_WHITE_SOFT = emissive("WhiteSoft", (0.95, 0.97, 1.0, 1), 1.0)
-M_FLOOR = make_mat("Floor", base=(0.005, 0.015, 0.07, 1), rough=0.12,
-                   metallic=0.3)
-M_PLATFORM = make_mat("Platform", base=(0.02, 0.05, 0.2, 1), rough=0.1,
-                      metallic=0.5)
+M_FLOOR = make_mat("Floor", base=(0.004, 0.012, 0.06, 1), rough=0.06,
+                   metallic=0.6)
+M_PLATFORM = make_mat("Platform", base=(0.02, 0.05, 0.2, 1), rough=0.05,
+                      metallic=0.8)
 
 # ------------------------------ camera --------------------------------
 DIST = 12.0
@@ -215,7 +266,7 @@ cam.rotation_euler = (math.radians(90 - ELEV), 0, 0)
 scene.camera = cam
 cam_data.dof.use_dof = True
 cam_data.dof.focus_distance = DIST
-cam_data.dof.aperture_fstop = 3.2
+cam_data.dof.aperture_fstop = 2.4
 
 
 def to_world(px, py):
@@ -364,7 +415,7 @@ def area(name, loc, energy, color, size, target):
 aim = bpy.data.objects.new("Aim", None)
 scene.collection.objects.link(aim)
 aim.location = (0, 0, 0)
-area("Key", (0, -6, 5), 120, (0.6, 0.75, 1.0), 6, aim)
+area("Key", (0, -6, 5), 120, (0.6, 0.75, 1.0), 3, aim)
 area("RimBack", (0, 5, 3), 250, (0.1, 0.35, 1.0), 6, aim)
 area("Under", (0, -3, pz + 0.5), 60, (0.1, 0.4, 1.0), 5, aim)
 
